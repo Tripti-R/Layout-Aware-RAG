@@ -22,6 +22,32 @@ export async function processPdf(toolId, file) {
   return data;
 }
 
+export async function processImages(layoutRelativePath, overwrite = true) {
+  const url = new URL(`${apiBase()}/api/process-images`);
+  url.searchParams.set("layout_relative_path", layoutRelativePath);
+  url.searchParams.set("overwrite", String(overwrite));
+
+  const res = await fetch(url.toString(), { method: "POST" });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = data?.detail || `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+export async function reconstructDocument(documentId) {
+  const res = await fetch(`${apiBase()}/api/reconstruct/${encodeURIComponent(documentId)}`, {
+    method: "POST"
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = data?.detail || `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
 export async function fetchResult(relativePath) {
   const url = new URL(`${apiBase()}/api/result`);
   url.searchParams.set("relative_path", relativePath);

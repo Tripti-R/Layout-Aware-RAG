@@ -1,13 +1,11 @@
 ﻿import React, { useEffect, useMemo, useState } from "react";
-import { fetchResult, listDocuments, processPdf, searchDocument } from "./api.js";
+import { fetchResult, listDocuments, processImages, processPdf, reconstructDocument, searchDocument } from "./api.js";
 
 const TOOLS = [
   { id: "docling", label: "Docling" },
   { id: "marker", label: "Marker" },
   { id: "pymupdf", label: "PyMuPDF (full pipeline)" },
   { id: "pymupdf4llm", label: "PyMuPDF4LLM" },
-  { id: "mineru", label: "MinerU" },
-  { id: "paddleocr", label: "PaddleOCR" },
   { id: "unstructured", label: "Unstructured" }
 ];
 
@@ -25,6 +23,13 @@ export default function App() {
   const [errors, setErrors] = useState({});
   const [runs, setRuns] = useState({});
   const [viewer, setViewer] = useState({ open: false, title: "", content: "" });
+  const [imageBusy, setImageBusy] = useState(false);
+  const [imageRun, setImageRun] = useState(null);
+  const [imageError, setImageError] = useState(null);
+  const [reconstructionBusy, setReconstructionBusy] = useState(false);
+  const [reconstructionRun, setReconstructionRun] = useState(null);
+  const [reconstructionError, setReconstructionError] = useState(null);
+  const [reconstructionStep, setReconstructionStep] = useState(-1);
 
   const canRun = useMemo(() => !!file && !busyTool, [file, busyTool]);
 
@@ -84,6 +89,51 @@ export default function App() {
     }
   }
 
+  async function runImageUnderstanding() {
+    const layout = runs.pymupdf?.outputs?.find((output) => output.name === "layout");
+    if (!layout) {
+      setImageError("Run PyMuPDF first to create the layout JSON.");
+      return;
+    }
+
+    setImageBusy(true);
+    setImageError(null);
+    try {
+      setImageRun(await processImages(layout.relative_path, true));
+    } catch (err) {
+      setImageRun(null);
+      setImageError(err.message || String(err));
+    } finally {
+      setImageBusy(false);
+    }
+  }
+
+  async function runReconstruction() {
+    const documentId = runs.pymupdf?.document_id;
+    if (!documentId || !imageRun) return;
+
+    setReconstructionBusy(true);
+    setReconstructionError(null);
+    setReconstructionRun(null);
+
+    const stages = [0, 1, 2, 3, 4, 5];
+    for (let index = 0; index < stages.length; index += 1) {
+      setReconstructionStep(index);
+      await new Promise((resolve) => setTimeout(resolve, 220));
+    }
+
+    try {
+      const result = await reconstructDocument(documentId);
+      setReconstructionRun(result);
+      setReconstructionStep(5);
+    } catch (err) {
+      setReconstructionRun(null);
+      setReconstructionError(err.message || String(err));
+    } finally {
+      setReconstructionBusy(false);
+    }
+  }
+
   async function openFile(output) {
     try {
       const res = await fetchResult(output.relative_path);
@@ -120,6 +170,13 @@ export default function App() {
         {file ? <div className="hint">Selected: {file.name}</div> : null}
 
         <div className="toolbar">
+          <button
+            className="btn"
+            disabled={!runs.pymupdf || imageBusy}
+            onClick={runImageUnderstanding}
+          >
+            {imageBusy ? "Processing images..." : "Search Image Processing"}
+          </button>
           {TOOLS.map((t) => (
             <button
               key={t.id}
@@ -132,6 +189,116 @@ export default function App() {
             </button>
           ))}
         </div>
+      </section>
+
+      <section className="card">
+        <div className="cardTitle">
+          <h2>Unified Document Reconstruction</h2>
+          <code className="muted">layout → normalized canonical JSON</code>
+        </div>
+
+        {(() => {
+          const reconstructionSteps = [
+            { label: "Discover", detail: "Layout, native, vision, Docling, Unstructured" },
+            { label: "Normalize", detail: "Common element types and provenance" },
+            { label: "Match", detail: "IDs, geometry and text similarity" },
+            { label: "Reading order", detail: "Page, column and heading structure" },
+            { label: "Assemble", detail: "Sections, tables, figures and assets" },
+            { label: "Validate", detail: "IDs, pages, assets and relationships" }
+          ];
+          const layoutReady = Boolean(runs.pymupdf?.outputs?.find((output) => output.name === "layout"));
+          const canReconstruct = layoutReady && Boolean(imageRun) && !reconstructionBusy;
+
+          return (
+            <>
+              <div className="pipeline">
+                {reconstructionSteps.map((step, index) => {
+                  const complete = reconstructionStep > index || Boolean(reconstructionRun);
+                  const active = reconstructionBusy && reconstructionStep === index;
+                  return (
+                    <div className={`pipeStep ${complete ? "complete" : ""} ${active ? "active" : ""}`} key={step.label}>
+                      <div className="pipeMarker">{complete ? "✓" : index + 1}</div>
+                      <div>
+                        <strong>{step.label}</strong>
+                        <div className="pipeDetail">{step.detail}</div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="toolbar">
+                <button className="btn" disabled={!canReconstruct} onClick={runReconstruction}>
+                  {reconstructionBusy ? "Reconstructing..." : "Reconstruct"}
+                </button>
+              </div>
+
+              {!layoutReady ? (
+                <div className="hint">Checkpoint 1: Run PyMuPDF first.</div>
+              ) : !imageRun ? (
+                <div className="hint">Checkpoint 2: Complete Image Processing first.</div>
+              ) : null}
+              {reconstructionError ? <div className="error">{reconstructionError}</div> : null}
+
+              {reconstructionRun ? (
+                <>
+                  <div className="kv">
+                    <div className="k">document_id</div>
+                    <div className="v"><code>{reconstructionRun.document_id}</code></div>
+                  </div>
+                  <div className="hitMeta">
+                    {reconstructionRun.processing.statistics.page_count} pages · {reconstructionRun.processing.statistics.element_count} elements · {reconstructionRun.processing.statistics.figure_elements} figures · {reconstructionRun.processing.statistics.table_elements} tables · {reconstructionRun.processing.statistics.section_count} sections
+                  </div>
+                  <div className="outputs">
+                    <div className="outputRow">
+                      <div className="outMeta">
+                        <div className="outName"><strong>canonical_document</strong></div>
+                        <div className="outPath"><code>{reconstructionRun.processing.output_path}</code></div>
+                      </div>
+                      <div className="outActions">
+                        <button className="btnSmall" onClick={() => navigator.clipboard.writeText(reconstructionRun.processing.output_path)}>Copy</button>
+                        <button className="btnSmall" onClick={() => setViewer({ open: true, title: reconstructionRun.processing.output_path, content: pretty(reconstructionRun) })}>View</button>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              ) : null}
+            </>
+          );
+        })()}
+      </section>
+
+      <section className="card">
+        <div className="cardTitle">
+          <h2>Image Understanding</h2>
+          <code className="muted">existing PDF assets</code>
+        </div>
+        {imageError ? <div className="error">{imageError}</div> : null}
+        {!imageRun ? (
+          <div className="hint">Run PyMuPDF, then process the PDF's extracted images.</div>
+        ) : (
+          <>
+            <div className="kv">
+              <div className="k">document_id</div>
+              <div className="v"><code>{imageRun.document_id}</code></div>
+            </div>
+            <div className="hitMeta">
+              {imageRun.image_count} images · {imageRun.success_count} success · {imageRun.error_count} errors · {imageRun.skipped_count} skipped
+            </div>
+            <div className="outputs">
+              <div className="outputRow">
+                <div className="outMeta">
+                  <div className="outName"><strong>{imageRun.output.name}</strong></div>
+                  <div className="outPath"><code>{imageRun.output.relative_path}</code></div>
+                </div>
+                <div className="outActions">
+                  <button className="btnSmall" onClick={() => navigator.clipboard.writeText(imageRun.output.relative_path)}>Copy</button>
+                  <button className="btnSmall" onClick={() => openFile(imageRun.output)}>View</button>
+                </div>
+              </div>
+            </div>
+          </>
+        )}
       </section>
 
       <section className="card">

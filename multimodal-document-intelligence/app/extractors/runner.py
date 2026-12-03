@@ -9,7 +9,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 from typing import Any
 
 from app.core.config import resolve_path, settings
@@ -61,8 +60,6 @@ SUPPORTED_TOOLS = {
     "marker": "Marker",
     "pymupdf": "PyMuPDF",
     "pymupdf4llm": "PyMuPDF4LLM",
-    "mineru": "MinerU",
-    "paddleocr": "PaddleOCR",
     "unstructured": "Unstructured",
 }
 
@@ -113,14 +110,8 @@ def run_extractor(tool: str, pdf_path: Path) -> tuple[str, list[OutputFile]]:
     if tool == "unstructured":
         return _run_unstructured(pdf_path)
 
-    if tool == "paddleocr":
-        return _run_paddleocr(pdf_path)
-
     if tool == "pymupdf4llm":
         return _run_pymupdf4llm(pdf_path)
-
-    if tool == "mineru":
-        return _run_mineru(pdf_path)
 
     if tool == "marker":
         return _run_marker(pdf_path)
@@ -303,125 +294,6 @@ def _run_unstructured(pdf_path: Path) -> tuple[str, list[OutputFile]]:
     return document_id, [OutputFile("unstructured_json", json_path)]
 
 
-def _run_paddleocr(pdf_path: Path) -> tuple[str, list[OutputFile]]:
-    logger.info("PADDLEOCR start pdf=%s", pdf_path)
-    # Paddle (Windows) can crash/throw unimplemented errors in the newer oneDNN/PIR executor path.
-    # Disabling oneDNN makes PaddleOCR slower but much more stable on CPU-only Windows setups.
-    os.environ.setdefault("FLAGS_use_mkldnn", "0")
-    out_dir = _tool_output_dir("paddleocr")
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    document_id = _make_document_id(pdf_path)
-    json_path = out_dir / f"{document_id}_paddleocr.json"
-
-    # PaddleOCR itself depends on paddlepaddle; importing paddle first can
-    # trigger Windows DLL load issues in some setups, so we rely on the
-    # PaddleOCR import below for dependency validation.
-
-    try:
-        import pymupdf
-
-        # PaddleOCR >= 3.7.0 imports optional benchmarking deps (torch)
-        # from its top-level __init__. On Windows, that often crashes with a
-        # WinError 127 DLL load error. We try the normal import first, then
-        # fall back to importing the internal pipeline without executing
-        # paddleocr/__init__.py.
-        try:
-            from paddleocr import PaddleOCR  # type: ignore
-        except Exception:
-            import importlib
-            import importlib.util
-            import types
-
-            spec = importlib.util.find_spec("paddleocr")
-            if spec is None or spec.submodule_search_locations is None:
-                raise
-
-            pkg = types.ModuleType("paddleocr")
-            pkg.__path__ = list(spec.submodule_search_locations)
-            sys.modules["paddleocr"] = pkg
-
-            pipelines = importlib.import_module("paddleocr._pipelines")
-            PaddleOCR = getattr(pipelines, "PaddleOCR")
-
-    except Exception as exc:  # pragma: no cover
-        logger.exception("PADDLEOCR import failed")
-        raise ToolNotInstalledError(
-            "PaddleOCR failed to import in the backend venv. "
-            "Original error: "
-            f"{exc}"
-        ) from exc
-
-    logger.info("PADDLEOCR init")
-    ocr = PaddleOCR(use_angle_cls=True, lang="en")
-
-    pages: list[dict[str, Any]] = []
-
-    with pymupdf.open(pdf_path) as document:
-        for page_index, page in enumerate(document):
-            page_number = page_index + 1
-            logger.info("PADDLEOCR render page=%s", page_number)
-
-            image_path = out_dir / f"{document_id}_page_{page_number:04d}.png"
-            pixmap = page.get_pixmap(
-                dpi=settings.pdf_render_dpi,
-                alpha=False,
-            )
-            pixmap.save(str(image_path))
-
-            logger.info("PADDLEOCR ocr page=%s", page_number)
-            try:
-                ocr_result = ocr.ocr(str(image_path), cls=True)
-            except TypeError:
-                ocr_result = ocr.ocr(str(image_path))
-
-            lines: list[dict[str, Any]] = []
-            for block in ocr_result or []:
-                for entry in block or []:
-                    try:
-                        bbox, (text, score) = entry
-                    except Exception:
-                        continue
-                    lines.append(
-                        {
-                            "text": text,
-                            "score": score,
-                            "bbox": bbox,
-                        }
-                    )
-
-            pages.append(
-                {
-                    "page_number": page_number,
-                    "rendered_image": str(image_path.relative_to(PROJECT_ROOT)).replace(
-                        "\\", "/"
-                    ),
-                    "line_count": len(lines),
-                    "lines": lines,
-                }
-            )
-
-    payload = {
-        "document_id": document_id,
-        "source": {"filename": pdf_path.name},
-        "processing": {
-            "tool": "PaddleOCR",
-            "lang": "en",
-            "render_dpi": settings.pdf_render_dpi,
-        },
-        "page_count": len(pages),
-        "pages": pages,
-    }
-
-    logger.info("PADDLEOCR write json: %s", json_path)
-    json_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-    return document_id, [OutputFile("paddleocr_json", json_path)]
-
-
 def _run_marker(pdf_path: Path) -> tuple[str, list[OutputFile]]:
     logger.info("MARKER start pdf=%s", pdf_path)
 
@@ -519,100 +391,3 @@ def _run_pymupdf4llm(pdf_path: Path) -> tuple[str, list[OutputFile]]:
     md_path.write_text(pymupdf4llm.to_markdown(str(pdf_path)), encoding="utf-8")
 
     return document_id, [OutputFile("pymupdf4llm_markdown", md_path)]
-
-
-def _run_mineru(pdf_path: Path) -> tuple[str, list[OutputFile]]:
-    logger.info("MINERU start pdf=%s", pdf_path)
-
-    out_dir = _tool_output_dir("mineru")
-    document_id = _make_document_id(pdf_path)
-    run_dir = out_dir / document_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    executable_name = "mineru.exe" if os.name == "nt" else "mineru"
-    python_dir = Path(sys.executable).resolve().parent
-    candidates = [
-        python_dir / executable_name,
-        python_dir / "Scripts" / executable_name,
-    ]
-    mineru = next(
-        (str(candidate) for candidate in candidates if candidate.exists()),
-        shutil.which("mineru"),
-    )
-
-    if not mineru:
-        raise ToolNotInstalledError(
-            "MinerU CLI not found. Install with: pip install -U \"mineru[all]\""
-        )
-
-    server_status = subprocess.run(
-        [mineru, "server", "status"],
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-    )
-
-    if "Server is not running" in (server_status.stdout or ""):
-        subprocess.Popen(
-            [mineru, "server", "start"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=(subprocess.DETACHED_PROCESS if os.name == "nt" else 0),
-        )
-
-    mineru_output_root = Path("C:/MinerU") if os.name == "nt" else Path(tempfile.gettempdir()) / "MinerU"
-    mineru_output_root.mkdir(parents=True, exist_ok=True)
-    temp_output = mineru_output_root / f"{document_id}.md"
-    temp_output.unlink(missing_ok=True)
-
-    completed = subprocess.run(
-            [
-                mineru,
-                "parse",
-                str(pdf_path),
-                "--output",
-                str(temp_output),
-                "--tier",
-                "flash",
-                "--json",
-                "--format",
-                "markdown",
-                "--wait",
-                "600",
-            ],
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-        )
-
-    if temp_output.exists():
-        target = run_dir / temp_output.name
-        shutil.copy2(temp_output, target)
-        temp_output.unlink(missing_ok=True)
-
-    log_path = run_dir / "mineru_stdout.txt"
-    log_path.write_text(
-        (completed.stdout or "") + "\n\n" + (completed.stderr or ""),
-        encoding="utf-8",
-    )
-
-    if completed.returncode != 0:
-        raise ToolNotInstalledError(
-            "MinerU failed to run. See mineru_stdout.txt in the output folder."
-        )
-
-    outputs: list[OutputFile] = [OutputFile("mineru_log", log_path)]
-    md_files = sorted(run_dir.rglob("*.md"), key=lambda p: p.stat().st_size, reverse=True)
-    json_files = sorted(
-        (p for p in run_dir.rglob("*.json")),
-        key=lambda p: p.stat().st_size,
-        reverse=True,
-    )
-    if md_files:
-        outputs.append(OutputFile("mineru_markdown", md_files[0]))
-    if json_files:
-        outputs.append(OutputFile("mineru_json", json_files[0]))
-
-    return document_id, outputs

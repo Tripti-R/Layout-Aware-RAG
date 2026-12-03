@@ -171,6 +171,57 @@ def get_result(relative_path: str) -> dict[str, Any]:
     raise HTTPException(status_code=415, detail="Unsupported file type")
 
 
+@app.post("/api/reconstruct/{document_id}")
+def reconstruct_document_api(document_id: str) -> dict[str, Any]:
+    """Reconstruct a canonical JSON from existing source outputs only."""
+    from app.reconstruction.pipeline import reconstruct_document
+
+    try:
+        return reconstruct_document(document_id, str(PROCESSED_DIR))
+    except Exception as exc:
+        logger.exception("RECONSTRUCTION unexpected error")
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {exc}") from exc
+
+
+@app.post("/api/process-images")
+def process_images(layout_relative_path: str, overwrite: bool = True) -> dict[str, Any]:
+    """Run standalone vision processing against already-extracted PDF assets."""
+    layout_path = _resolve_processed_relative_path(layout_relative_path)
+
+    if not layout_path.exists():
+        raise HTTPException(status_code=404, detail="Layout JSON not found")
+
+    if layout_path.suffix.lower() != ".json":
+        raise HTTPException(status_code=400, detail="Layout path must be a JSON file")
+
+    from app.vision.extract_images import extract_images
+
+    try:
+        payload = extract_images(layout_path, overwrite=overwrite)
+        output_path = Path(payload["output_path"])
+        relative_path = output_path.resolve().relative_to(PROJECT_ROOT).as_posix()
+
+        return {
+            "ok": True,
+            "document_id": payload["document_id"],
+            "output": {
+                "name": "image_details",
+                "absolute_path": str(output_path),
+                "relative_path": relative_path,
+                "size_bytes": output_path.stat().st_size,
+            },
+            "image_count": len(payload["images"]),
+            "success_count": sum(item.get("status") == "success" for item in payload["images"]),
+            "error_count": sum(item.get("status") == "error" for item in payload["images"]),
+            "skipped_count": sum(item.get("status") == "skipped" for item in payload["images"]),
+        }
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("IMAGE UNDERSTANDING unexpected error")
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {exc}") from exc
+
+
 @app.get("/api/documents")
 def list_documents() -> dict[str, Any]:
     from app.storage.vector_index import list_indexed_documents
