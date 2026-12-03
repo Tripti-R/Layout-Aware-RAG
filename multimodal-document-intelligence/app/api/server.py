@@ -8,7 +8,7 @@ import uuid
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.core.config import settings
+from app.core.config import resolve_path, settings
 from app.extractors.runner import (
     OutputFile,
     SUPPORTED_TOOLS,
@@ -19,8 +19,8 @@ from app.extractors.runner import (
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ORIGINALS_DIR = PROJECT_ROOT / settings.originals_dir
-PROCESSED_DIR = PROJECT_ROOT / settings.processed_dir
+ORIGINALS_DIR = resolve_path(settings.originals_dir)
+PROCESSED_DIR = resolve_path(settings.processed_dir)
 
 
 logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(levelname)s %(name)s: %(message)s')
@@ -32,12 +32,7 @@ app = FastAPI(title=settings.project_name)
 # React dev servers default to 5173 (Vite) and 3000 (CRA)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ],
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"] ,
     allow_headers=["*"],
@@ -77,6 +72,13 @@ def _save_upload(file: UploadFile) -> Path:
                 break
             f.write(chunk)
             bytes_written += len(chunk)
+            if bytes_written > settings.max_upload_mb * 1024 * 1024:
+                f.close()
+                out_path.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"File exceeds {settings.max_upload_mb} MB limit",
+                )
 
     logger.info('UPLOAD saved %s (%s bytes)', out_path, bytes_written)
     return out_path
@@ -123,6 +125,9 @@ def process_pdf(tool_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
             "outputs": [o.to_dict() for o in outputs],
         }
 
+    except HTTPException:
+        raise  # keep 400/413 from _save_upload instead of turning them into 500
+
     except UnsupportedToolError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -165,3 +170,34 @@ def get_result(relative_path: str) -> dict[str, Any]:
 
     raise HTTPException(status_code=415, detail="Unsupported file type")
 
+
+@app.get("/api/documents")
+def list_documents() -> dict[str, Any]:
+    from app.storage.vector_index import list_indexed_documents
+
+    return {"documents": list_indexed_documents()}
+
+
+@app.get("/api/search")
+def search_document(
+    document_id: str,
+    q: str,
+    k: int = 5,
+    chunk_type: str | None = None,
+) -> dict[str, Any]:
+    from app.core.ollama import OllamaError
+    from app.storage.vector_index import search
+
+    if not q.strip():
+        raise HTTPException(status_code=400, detail="Query must not be empty")
+
+    try:
+        results = search(document_id, q, max(1, min(k, 20)), chunk_type)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OllamaError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {"ok": True, "query": q, "results": results}

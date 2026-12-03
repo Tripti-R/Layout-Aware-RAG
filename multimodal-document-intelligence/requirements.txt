@@ -1,0 +1,16 @@
+# Core pipeline (PyMuPDF path + embeddings)
+pymupdf>=1.24
+numpy>=1.26
+
+# Application and API
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic
+pydantic-settings
+python-dotenv
+pillow
+
+# Testing
+pytest
+httpx

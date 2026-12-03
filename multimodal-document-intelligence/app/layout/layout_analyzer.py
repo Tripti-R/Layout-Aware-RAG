@@ -2,6 +2,7 @@
 import json
 import re
 import argparse
+from collections import Counter
 from pathlib import Path
 from statistics import median
 
@@ -9,7 +10,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 # Unicode escapes avoid PowerShell / file-encoding corruption.
 BULLET_PATTERN = re.compile(
-    r"^\s*[\u2022\u25cf\u25aa\u25e6\u2043\u25b8\u25ba\u2013\u2014*]\s*"
+    r"^\s*[\u2022\u25cf\u25aa\u25e6\u2043\u25b8\u25ba\u2013\u2014*"
+    r"\u00b7\u2219\uf0b7\uf0a7]\s*"
 )
 
 NUMBERED_ITEM_PATTERN = re.compile(
@@ -593,6 +595,7 @@ def reconstruct_table(header_block, data_block, caption_block=None):
 
     return {
         "type": "table",
+        "element_id": f"{data_block['element_id']}_table",
         "table_id": f"{data_block['element_id']}_table",
         "caption": caption,
         "columns": columns,
@@ -655,12 +658,254 @@ def detect_tables(text_blocks):
     return tables, consumed_ids
 
 
-def analyze_page(page):
-    """Analyze text blocks and construct interpreted elements."""
-    text_blocks = [
+PAGE_NUMBER_PATTERN = re.compile(
+    r"^\s*(page\s+)?\d+(\s*(/|of)\s*\d+)?\s*$", re.IGNORECASE
+)
+
+
+def _furniture_key(text):
+    return re.sub(r"\d+", "#", " ".join(text.lower().split()))
+
+
+def find_page_furniture(pages, edge=0.08, min_ratio=0.5):
+    """
+    Find running headers, footers and page numbers.
+
+    A block in the top/bottom margin is furniture when its text (digits
+    ignored) repeats on at least half of the pages, or when it is a bare
+    page number. Furniture is kept in the output, but typed so that
+    downstream stages can skip it.
+    """
+    per_page = []
+    counts = Counter()
+
+    for page in pages:
+        height = page.get("height", 792)
+        found = {}
+
+        for block in page.get("elements", []):
+            if block.get("type") != "text" or not block.get("bbox"):
+                continue
+
+            y0, y1 = block["bbox"][1], block["bbox"][3]
+
+            if y1 < height * edge or y0 > height * (1 - edge):
+                text = get_block_text(block)
+
+                if text:
+                    found[block["element_id"]] = (
+                        text,
+                        _furniture_key(text),
+                    )
+
+        per_page.append(found)
+        counts.update({key for _, key in found.values()})
+
+    total = len(pages)
+    furniture = set()
+
+    for found in per_page:
+        for element_id, (text, key) in found.items():
+            repeated = total >= 3 and counts[key] >= max(2, min_ratio * total)
+
+            if repeated or PAGE_NUMBER_PATTERN.match(text):
+                furniture.add(element_id)
+
+    return furniture
+
+
+def overlap_ratio(inner, outer):
+    """Fraction of the `inner` box that lies inside the `outer` box."""
+    ix0, iy0 = max(inner[0], outer[0]), max(inner[1], outer[1])
+    ix1, iy1 = min(inner[2], outer[2]), min(inner[3], outer[3])
+    area = (inner[2] - inner[0]) * (inner[3] - inner[1])
+
+    if ix1 <= ix0 or iy1 <= iy0 or area <= 0:
+        return 0.0
+
+    return ((ix1 - ix0) * (iy1 - iy0)) / area
+
+
+def tables_from_native(page, text_blocks, page_number):
+    """
+    Build table elements from tables detected by the native parser.
+
+    The first row becomes the header. Text blocks inside the table box,
+    and a "Table N" caption directly above it, are consumed.
+    """
+    tables, consumed = [], set()
+
+    for position, native in enumerate(page.get("tables", [])):
+        raw_rows = native.get("rows") or []
+        bbox = native.get("bbox")
+
+        if len(raw_rows) < 2 or not bbox:
+            continue
+
+        inside = [
+            block for block in text_blocks
+            if block.get("bbox")
+            and overlap_ratio(block["bbox"], bbox) >= 0.6
+        ]
+
+        caption_block, best_gap = None, 45.0
+
+        for block in text_blocks:
+            if not block.get("bbox"):
+                continue
+
+            if not re.match(r"^\s*Table\s+\d+", get_block_text(block), re.I):
+                continue
+
+            gap = bbox[1] - block["bbox"][3]
+
+            if -2 <= gap < best_gap:
+                caption_block, best_gap = block, gap
+
+        width = max(len(row) for row in raw_rows)
+        header = raw_rows[0] + [""] * (width - len(raw_rows[0]))
+
+        columns = [
+            {
+                "column_index": index,
+                "name": name or f"column_{index + 1}",
+            }
+            for index, name in enumerate(header)
+        ]
+
+        rows = []
+
+        for row_index, raw in enumerate(raw_rows[1:]):
+            raw = raw + [""] * (width - len(raw))
+            rows.append({
+                "row_index": row_index,
+                "cells": [
+                    {"column_index": index, "text": text}
+                    for index, text in enumerate(raw)
+                ],
+            })
+
+        source_ids = [block["element_id"] for block in inside]
+
+        if caption_block is not None:
+            source_ids.insert(0, caption_block["element_id"])
+            inside.append(caption_block)
+
+        table_id = f"p{page_number:04d}_t{position:02d}"
+
+        tables.append({
+            "type": "table",
+            "element_id": table_id,
+            "table_id": table_id,
+            "caption": (
+                get_block_text(caption_block) if caption_block else None
+            ),
+            "columns": columns,
+            "rows": rows,
+            "bbox": union_bbox([bbox] + [
+                caption_block["bbox"]
+            ] if caption_block else [bbox]),
+            "source_element_ids": source_ids,
+            "confidence": 0.90,
+            "classification_method": "pymupdf_find_tables",
+        })
+
+        consumed.update(source_ids)
+
+    return tables, consumed
+
+
+def detect_layout_type(elements, page_width):
+    """Classify a page as single_column or two_column from block geometry."""
+    narrow = [
+        element for element in elements
+        if element.get("bbox")
+        and (element["bbox"][2] - element["bbox"][0]) < page_width * 0.6
+    ]
+
+    mid = page_width / 2
+    left = [e for e in narrow if bbox_center(e["bbox"])[0] < mid]
+    right = [e for e in narrow if bbox_center(e["bbox"])[0] >= mid]
+
+    if len(left) >= 3 and len(right) >= 3:
+        gutter_ok = (
+            max(e["bbox"][2] for e in left)
+            <= min(e["bbox"][0] for e in right) + 10
+        )
+
+        if gutter_ok:
+            return "two_column"
+
+    return "single_column"
+
+
+def order_elements(elements, page_width, layout_type):
+    """
+    Reading order. Single column: top to bottom. Two columns: wide blocks
+    split the page into bands; inside a band the left column is read
+    before the right one.
+    """
+    def key(element):
+        box = element.get("bbox") or [0, 0, 0, 0]
+        return (box[1], box[0])
+
+    ordered = sorted(elements, key=key)
+
+    if layout_type != "two_column":
+        return ordered
+
+    mid = page_width / 2
+    result, band_left, band_right = [], [], []
+
+    for element in ordered:
+        box = element.get("bbox")
+
+        if not box or (box[2] - box[0]) >= page_width * 0.6:
+            result.extend(band_left + band_right)
+            band_left, band_right = [], []
+            result.append(element)
+        elif bbox_center(box)[0] < mid:
+            band_left.append(element)
+        else:
+            band_right.append(element)
+
+    result.extend(band_left + band_right)
+    return result
+
+
+def attach_figure_captions(elements):
+    """Link each figure to the nearest figure caption just below it."""
+    captions = [e for e in elements if e["type"] == "figure_caption"]
+
+    for figure in (e for e in elements if e["type"] == "figure"):
+        fx0, fy0, fx1, fy1 = figure["bbox"]
+        best, best_gap = None, 70.0
+
+        for caption in captions:
+            cx0, cy0, cx1, _ = caption["bbox"]
+            gap = cy0 - fy1
+            horizontal_overlap = min(fx1, cx1) - max(fx0, cx0)
+
+            if -4 <= gap < best_gap and horizontal_overlap > 0:
+                best, best_gap = caption, gap
+
+        if best is not None:
+            figure["caption_element_id"] = best["element_id"]
+
+
+def analyze_page(page, carry_section=None, furniture_ids=None):
+    """Analyze one page and construct interpreted elements."""
+    furniture_ids = furniture_ids or set()
+
+    all_text_blocks = [
         block
         for block in page.get("elements", [])
         if block.get("type") == "text"
+    ]
+
+    text_blocks = [
+        block for block in all_text_blocks
+        if block["element_id"] not in furniture_ids
     ]
 
     all_sizes = [
@@ -675,21 +920,46 @@ def analyze_page(page):
     page_width = page.get("width", 612)
     page_number = page.get("page_number", 1)
 
-    # Detect tables before ordinary text classification.
-    tables, consumed_table_ids = detect_tables(text_blocks)
+    # Tables: native detector first, coordinate heuristic for the rest.
+    native_tables, consumed = tables_from_native(
+        page, text_blocks, page_number
+    )
+
+    remaining = [
+        block for block in text_blocks
+        if block["element_id"] not in consumed
+    ]
+
+    heuristic_tables, heuristic_consumed = detect_tables(remaining)
+
+    for table in heuristic_tables:
+        table.setdefault("element_id", table["table_id"])
+
+    tables = native_tables + heuristic_tables
+    consumed |= heuristic_consumed
 
     interpreted = []
-    current_section = None
     previous_blocks = []
 
-    for block in text_blocks:
+    for block in all_text_blocks:
         source_id = block["element_id"]
         text = get_block_text(block)
 
-        if source_id in consumed_table_ids:
-            previous_blocks.append({
-                "_classification": "table_component",
+        if source_id in furniture_ids:
+            interpreted.append({
+                "element_id": f"{source_id}_interpreted",
+                "type": "page_furniture",
+                "text": text,
+                "bbox": block.get("bbox"),
+                "source_block_ids": [source_id],
+                "section": None,
+                "confidence": 0.85,
+                "classification_method": "repeated_margin_text",
             })
+            continue
+
+        if source_id in consumed:
+            previous_blocks.append({"_classification": "table_component"})
             continue
 
         classification = classify_block(
@@ -701,27 +971,19 @@ def analyze_page(page):
             previous_blocks,
         )
 
-        if classification == "section_heading":
-            current_section = text
-
         if classification == "list":
-            items = split_bullet_items(block)
-
-            for item in items:
+            for item in split_bullet_items(block):
                 interpreted.append({
-                    "element_id": (
-                        f"{source_id}_item_{item['item_index']}"
-                    ),
+                    "element_id": f"{source_id}_item_{item['item_index']}",
                     "type": "list_item",
                     "text": item["text"],
                     "bbox": item["bbox"],
                     "source_block_ids": [source_id],
                     "source_line_indices": item["source_line_indices"],
-                    "section": current_section,
+                    "section": None,
                     "confidence": 0.90,
                     "classification_method": "bullet_marker",
                 })
-
         else:
             interpreted.append({
                 "element_id": f"{source_id}_interpreted",
@@ -729,7 +991,7 @@ def analyze_page(page):
                 "text": text,
                 "bbox": block.get("bbox"),
                 "source_block_ids": [source_id],
-                "section": current_section,
+                "section": None,
                 "confidence": (
                     0.95 if classification == "hyperlink"
                     else 0.85 if classification in {
@@ -750,27 +1012,63 @@ def analyze_page(page):
                 ),
             })
 
-        previous_blocks.append({
-            "_classification": classification,
+        previous_blocks.append({"_classification": classification})
+
+    # Figures: embedded images and vector graphics.
+    page_area = page_width * page_height
+
+    for block in page.get("elements", []):
+        if block.get("type") not in {"image", "vector_figure"}:
+            continue
+
+        bbox = block.get("bbox")
+
+        if not bbox:
+            continue
+
+        area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+
+        if area <= 0 or area > page_area * 0.9:
+            continue
+
+        interpreted.append({
+            "element_id": f"{block['element_id']}_interpreted",
+            "type": "figure",
+            "bbox": bbox,
+            "image_path": block.get("image_path"),
+            "figure_source": (
+                "embedded_image" if block["type"] == "image"
+                else "vector_graphics"
+            ),
+            "source_block_ids": [block["element_id"]],
+            "section": None,
+            "confidence": 0.90,
+            "classification_method": "native_figure_block",
         })
 
-    # Add reconstructed tables as first-class interpreted elements.
-    for table in tables:
-        table["section"] = current_section
-        interpreted.append(table)
+    interpreted.extend(tables)
 
-    # Restore approximate reading order by vertical position.
-    interpreted.sort(
-        key=lambda element: (
-            element.get("bbox", [0, 0, 0, 0])[1]
-            if element.get("bbox") else 0
-        )
-    )
+    # Reading order, then section assignment (carried across pages).
+    content = [e for e in interpreted if e["type"] != "page_furniture"]
+    layout_type = detect_layout_type(content, page_width)
+    interpreted = order_elements(interpreted, page_width, layout_type)
+
+    current_section = carry_section
+
+    for element in interpreted:
+        if element["type"] == "section_heading":
+            current_section = element["text"]
+
+        element["section"] = current_section
+
+    attach_figure_captions(interpreted)
 
     return {
         "page_number": page_number,
-        "layout_type": "unclassified",
+        "layout_type": layout_type,
+        "ocr_used": page.get("ocr_used", False),
         "body_font_size_estimate": round(body_font_size, 2),
+        "end_section": current_section,
         "elements": interpreted,
     }
 
@@ -781,17 +1079,23 @@ def analyze_document(input_path, output_path=None):
     with input_path.open("r", encoding="utf-8") as file:
         document = json.load(file)
 
-    analyzed_pages = [
-        analyze_page(page)
-        for page in document.get("pages", [])
-    ]
+    pages = document.get("pages", [])
+    furniture = find_page_furniture(pages)
+
+    analyzed_pages = []
+    carry_section = None
+
+    for page in pages:
+        analyzed = analyze_page(page, carry_section, furniture)
+        carry_section = analyzed["end_section"] or carry_section
+        analyzed_pages.append(analyzed)
 
     result = {
         "document_id": document.get("document_id"),
         "source": document.get("source"),
         "processing": {
             "analyzer": "rule_based_layout_analyzer",
-            "version": "0.2.0",
+            "version": "0.3.0",
             "source_parser": document.get(
                 "processing", {}
             ).get("parser"),
@@ -818,7 +1122,7 @@ def analyze_document(input_path, output_path=None):
     print("Output:", output_path)
 
     for page in analyzed_pages:
-        print(f"\nPage {page['page_number']}")
+        print(f"\nPage {page['page_number']} ({page['layout_type']})")
 
         for element in page["elements"]:
             if element["type"] == "table":

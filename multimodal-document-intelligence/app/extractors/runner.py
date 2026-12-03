@@ -9,9 +9,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
-from app.core.config import settings
+from app.core.config import resolve_path, settings
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -59,6 +60,8 @@ SUPPORTED_TOOLS = {
     "docling": "Docling",
     "marker": "Marker",
     "pymupdf": "PyMuPDF",
+    "pymupdf4llm": "PyMuPDF4LLM",
+    "mineru": "MinerU",
     "paddleocr": "PaddleOCR",
     "unstructured": "Unstructured",
 }
@@ -78,9 +81,7 @@ def _hash_file(path: Path) -> str:
 
 
 def _tool_output_dir(tool: str) -> Path:
-    # Keep the user-requested folder name for PyMuPDF results.
-    folder = "pymopdf" if tool == "pymupdf" else tool
-    return PROJECT_ROOT / settings.processed_dir / folder
+    return resolve_path(settings.processed_dir) / tool
 
 
 def _make_document_id(pdf_path: Path) -> str:
@@ -115,6 +116,12 @@ def run_extractor(tool: str, pdf_path: Path) -> tuple[str, list[OutputFile]]:
     if tool == "paddleocr":
         return _run_paddleocr(pdf_path)
 
+    if tool == "pymupdf4llm":
+        return _run_pymupdf4llm(pdf_path)
+
+    if tool == "mineru":
+        return _run_mineru(pdf_path)
+
     if tool == "marker":
         return _run_marker(pdf_path)
 
@@ -135,6 +142,8 @@ def _run_pymupdf(pdf_path: Path) -> tuple[str, list[OutputFile]]:
         pdf_path,
         output_dir=out_dir,
         dpi=settings.pdf_render_dpi,
+        ocr_min_chars=settings.ocr_min_chars,
+        ocr_language=settings.ocr_language,
     )
     logger.info("PYMUPDF native done: %s", native_path)
 
@@ -171,7 +180,28 @@ def _run_pymupdf(pdf_path: Path) -> tuple[str, list[OutputFile]]:
         OutputFile("validation", validation_path),
     ]
 
-    return document_id or native_path.stem, outputs
+    document_id = document_id or native_path.stem
+
+    # Unified text document (+ figure descriptions) and vector index.
+    from app.normalization.compose import compose
+    from app.storage.vector_index import build_index
+
+    logger.info("PYMUPDF compose start")
+    md_path, blocks_path = compose(layout_path, pdf_path)
+    outputs += [
+        OutputFile("unified_markdown", md_path),
+        OutputFile("unified_blocks", blocks_path),
+    ]
+
+    try:
+        logger.info("PYMUPDF embeddings start")
+        index_dir = build_index(document_id, blocks_path)
+        outputs.append(OutputFile("vector_meta", index_dir / "meta.json"))
+        outputs.append(OutputFile("vector_chunks", index_dir / "chunks.json"))
+    except Exception as exc:  # Ollama down etc.: extraction results stay usable
+        logger.warning("PYMUPDF indexing skipped: %s", exc)
+
+    return document_id, outputs
 
 
 def _run_docling(pdf_path: Path) -> tuple[str, list[OutputFile]]:
@@ -193,9 +223,10 @@ def _run_docling(pdf_path: Path) -> tuple[str, list[OutputFile]]:
     converter = DocumentConverter()
     result = converter.convert(pdf_path)
 
-    assembled = getattr(result, "assembled", None)
+    # DoclingDocument (with export_to_dict / export_to_markdown) lives on `.document`.
+    assembled = getattr(result, "document", None)
     if assembled is None:
-        raise RuntimeError("Docling conversion returned no assembled document")
+        raise RuntimeError("Docling conversion returned no document")
 
     json_path = out_dir / f"{document_id}_docling.json"
     md_path = out_dir / f"{document_id}_docling.md"
@@ -402,13 +433,17 @@ def _run_marker(pdf_path: Path) -> tuple[str, list[OutputFile]]:
     run_dir.mkdir(parents=True, exist_ok=True)
 
     marker_single: str | None = None
-    candidate = Path(sys.executable).resolve().parent / (
-        "marker_single.exe" if os.name == "nt" else "marker_single"
+    executable_name = "marker_single.exe" if os.name == "nt" else "marker_single"
+    python_dir = Path(sys.executable).resolve().parent
+    candidates = [
+        python_dir / executable_name,
+        python_dir / "Scripts" / executable_name,
+    ]
+
+    marker_single = next(
+        (str(candidate) for candidate in candidates if candidate.exists()),
+        shutil.which("marker_single"),
     )
-    if candidate.exists():
-        marker_single = str(candidate)
-    else:
-        marker_single = shutil.which("marker_single")
 
     if not marker_single:
         raise ToolNotInstalledError(
@@ -421,9 +456,12 @@ def _run_marker(pdf_path: Path) -> tuple[str, list[OutputFile]]:
     cmd = [
         marker_single,
         str(pdf_path),
+        "--output_dir",
         str(run_dir),
-        "--langs",
-        "English",
+        "--output_format",
+        "markdown",
+        "--mode",
+        "fast",
     ]
 
     completed = subprocess.run(
@@ -444,7 +482,7 @@ def _run_marker(pdf_path: Path) -> tuple[str, list[OutputFile]]:
         )
 
     md_files = sorted(
-        run_dir.glob("*.md"),
+        run_dir.rglob("*.md"),
         key=lambda p: p.stat().st_size,
         reverse=True,
     )
@@ -463,6 +501,118 @@ def _run_marker(pdf_path: Path) -> tuple[str, list[OutputFile]]:
     return document_id, outputs
 
 
+def _run_pymupdf4llm(pdf_path: Path) -> tuple[str, list[OutputFile]]:
+    logger.info("PYMUPDF4LLM start pdf=%s", pdf_path)
+
+    try:
+        import pymupdf4llm
+    except Exception as exc:  # pragma: no cover
+        raise ToolNotInstalledError(
+            "pymupdf4llm is not installed. Install with: pip install pymupdf4llm"
+        ) from exc
+
+    out_dir = _tool_output_dir("pymupdf4llm")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    document_id = _make_document_id(pdf_path)
+    md_path = out_dir / f"{document_id}_pymupdf4llm.md"
+    md_path.write_text(pymupdf4llm.to_markdown(str(pdf_path)), encoding="utf-8")
+
+    return document_id, [OutputFile("pymupdf4llm_markdown", md_path)]
 
 
+def _run_mineru(pdf_path: Path) -> tuple[str, list[OutputFile]]:
+    logger.info("MINERU start pdf=%s", pdf_path)
 
+    out_dir = _tool_output_dir("mineru")
+    document_id = _make_document_id(pdf_path)
+    run_dir = out_dir / document_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    executable_name = "mineru.exe" if os.name == "nt" else "mineru"
+    python_dir = Path(sys.executable).resolve().parent
+    candidates = [
+        python_dir / executable_name,
+        python_dir / "Scripts" / executable_name,
+    ]
+    mineru = next(
+        (str(candidate) for candidate in candidates if candidate.exists()),
+        shutil.which("mineru"),
+    )
+
+    if not mineru:
+        raise ToolNotInstalledError(
+            "MinerU CLI not found. Install with: pip install -U \"mineru[all]\""
+        )
+
+    server_status = subprocess.run(
+        [mineru, "server", "status"],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+    )
+
+    if "Server is not running" in (server_status.stdout or ""):
+        subprocess.Popen(
+            [mineru, "server", "start"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=(subprocess.DETACHED_PROCESS if os.name == "nt" else 0),
+        )
+
+    mineru_output_root = Path("C:/MinerU") if os.name == "nt" else Path(tempfile.gettempdir()) / "MinerU"
+    mineru_output_root.mkdir(parents=True, exist_ok=True)
+    temp_output = mineru_output_root / f"{document_id}.md"
+    temp_output.unlink(missing_ok=True)
+
+    completed = subprocess.run(
+            [
+                mineru,
+                "parse",
+                str(pdf_path),
+                "--output",
+                str(temp_output),
+                "--tier",
+                "flash",
+                "--json",
+                "--format",
+                "markdown",
+                "--wait",
+                "600",
+            ],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+        )
+
+    if temp_output.exists():
+        target = run_dir / temp_output.name
+        shutil.copy2(temp_output, target)
+        temp_output.unlink(missing_ok=True)
+
+    log_path = run_dir / "mineru_stdout.txt"
+    log_path.write_text(
+        (completed.stdout or "") + "\n\n" + (completed.stderr or ""),
+        encoding="utf-8",
+    )
+
+    if completed.returncode != 0:
+        raise ToolNotInstalledError(
+            "MinerU failed to run. See mineru_stdout.txt in the output folder."
+        )
+
+    outputs: list[OutputFile] = [OutputFile("mineru_log", log_path)]
+    md_files = sorted(run_dir.rglob("*.md"), key=lambda p: p.stat().st_size, reverse=True)
+    json_files = sorted(
+        (p for p in run_dir.rglob("*.json")),
+        key=lambda p: p.stat().st_size,
+        reverse=True,
+    )
+    if md_files:
+        outputs.append(OutputFile("mineru_markdown", md_files[0]))
+    if json_files:
+        outputs.append(OutputFile("mineru_json", json_files[0]))
+
+    return document_id, outputs

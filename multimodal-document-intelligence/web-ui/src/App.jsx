@@ -1,10 +1,12 @@
-﻿import React, { useMemo, useState } from "react";
-import { fetchResult, processPdf } from "./api.js";
+﻿import React, { useEffect, useMemo, useState } from "react";
+import { fetchResult, listDocuments, processPdf, searchDocument } from "./api.js";
 
 const TOOLS = [
   { id: "docling", label: "Docling" },
   { id: "marker", label: "Marker" },
-  { id: "pymupdf", label: "PyMuPDF" },
+  { id: "pymupdf", label: "PyMuPDF (full pipeline)" },
+  { id: "pymupdf4llm", label: "PyMuPDF4LLM" },
+  { id: "mineru", label: "MinerU" },
   { id: "paddleocr", label: "PaddleOCR" },
   { id: "unstructured", label: "Unstructured" }
 ];
@@ -26,6 +28,45 @@ export default function App() {
 
   const canRun = useMemo(() => !!file && !busyTool, [file, busyTool]);
 
+  const [docs, setDocs] = useState([]);
+  const [searchDoc, setSearchDoc] = useState("");
+  const [query, setQuery] = useState("");
+  const [chunkType, setChunkType] = useState("");
+  const [hits, setHits] = useState([]);
+  const [searchError, setSearchError] = useState(null);
+  const [searching, setSearching] = useState(false);
+
+  async function refreshDocs() {
+    try {
+      const list = await listDocuments();
+      setDocs(list);
+      if (list.length && !list.some((d) => d.document_id === searchDoc)) {
+        setSearchDoc(list[list.length - 1].document_id);
+      }
+    } catch {
+      /* backend may not be running yet */
+    }
+  }
+
+  useEffect(() => {
+    refreshDocs();
+  }, []);
+
+  async function runSearch(e) {
+    e.preventDefault();
+    if (!searchDoc || !query.trim()) return;
+    setSearching(true);
+    setSearchError(null);
+    try {
+      setHits(await searchDocument(searchDoc, query, 5, chunkType));
+    } catch (err) {
+      setHits([]);
+      setSearchError(err.message || String(err));
+    } finally {
+      setSearching(false);
+    }
+  }
+
   async function runTool(toolId) {
     if (!file) return;
 
@@ -35,6 +76,7 @@ export default function App() {
     try {
       const result = await processPdf(toolId, file);
       setRuns((p) => ({ ...p, [toolId]: result }));
+      refreshDocs();
     } catch (err) {
       setErrors((p) => ({ ...p, [toolId]: err.message || String(err) }));
     } finally {
@@ -90,6 +132,54 @@ export default function App() {
             </button>
           ))}
         </div>
+      </section>
+
+      <section className="card">
+        <div className="cardTitle">
+          <h2>Search indexed documents</h2>
+          <code className="muted">/api/search</code>
+        </div>
+        {!docs.length ? (
+          <div className="hint">Run the PyMuPDF pipeline on a PDF first (needs Ollama for embeddings).</div>
+        ) : (
+          <form onSubmit={runSearch}>
+            <div className="toolbar">
+              <select value={searchDoc} onChange={(e) => setSearchDoc(e.target.value)}>
+                {docs.map((d) => (
+                  <option key={d.document_id} value={d.document_id}>
+                    {d.document_id} ({d.chunk_count} chunks)
+                  </option>
+                ))}
+              </select>
+              <select value={chunkType} onChange={(e) => setChunkType(e.target.value)}>
+                <option value="">all types</option>
+                <option value="text">text</option>
+                <option value="table">tables</option>
+                <option value="figure">figures</option>
+              </select>
+              <input
+                className="searchInput"
+                placeholder="Ask about text, a table value or a figure..."
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              <button className="btn" type="submit" disabled={searching || !query.trim()}>
+                {searching ? "Searching..." : "Search"}
+              </button>
+            </div>
+          </form>
+        )}
+        {searchError ? <div className="error">{searchError}</div> : null}
+        {hits.map((h) => (
+          <div className="hit" key={h.chunk_id}>
+            <div className="hitMeta">
+              <strong>{h.chunk_type}</strong> · page {h.page_start}
+              {h.page_end !== h.page_start ? `-${h.page_end}` : ""} · score {h.score}
+              {h.section ? ` · ${h.section}` : ""}
+            </div>
+            <pre className="hitText">{h.text}</pre>
+          </div>
+        ))}
       </section>
 
       <section className="grid">

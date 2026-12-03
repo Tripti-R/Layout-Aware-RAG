@@ -1,0 +1,18 @@
+# Optional heavy extractors. Install into a separate venv if they conflict:
+#   pip install -r requirements-extractors.txt
+docling
+pymupdf4llm
+marker-pdf
+unstructured[pdf]
+unstructured-inference
+# MinerU:   pip install -U "mineru[all]==4.3.0"
+mineru[all]==4.3.0
+# PaddleOCR (only needed for the standalone paddleocr tool):
+# This pair is verified on Windows/Python 3.11.
+paddleocr==2.10.0
+paddlepaddle==2.6.2
+albumentations==1.3.1
+protobuf==3.20.2
+pypdfium2==5.10.1
+torch==2.6.0
+torchvision==0.21.0

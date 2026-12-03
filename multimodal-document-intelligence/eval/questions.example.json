@@ -1,0 +1,5 @@
+[
+  {"question": "What is the accuracy of the best model?", "page": 2, "type": "table"},
+  {"question": "Which classifiers were compared?", "page": 1, "type": "text"},
+  {"question": "What does the bar chart show about model accuracy?", "page": 2, "type": "figure"}
+]

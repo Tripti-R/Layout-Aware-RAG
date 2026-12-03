@@ -12,6 +12,8 @@ data/processed/*
 data/page_images/*
 data/assets/*
 data/logs/*
+data/unified/*
+data/vectors/*
 
 # Keep directory structure
 !data/originals/.gitkeep

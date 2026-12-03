@@ -35,3 +35,23 @@ export async function fetchResult(relativePath) {
 
   return data;
 }
+
+export async function listDocuments() {
+  const res = await fetch(`${apiBase()}/api/documents`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.detail || `Request failed (${res.status})`);
+  return data.documents || [];
+}
+
+export async function searchDocument(documentId, query, k = 5, chunkType = "") {
+  const url = new URL(`${apiBase()}/api/search`);
+  url.searchParams.set("document_id", documentId);
+  url.searchParams.set("q", query);
+  url.searchParams.set("k", String(k));
+  if (chunkType) url.searchParams.set("chunk_type", chunkType);
+
+  const res = await fetch(url.toString());
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.detail || `Request failed (${res.status})`);
+  return data.results || [];
+}
