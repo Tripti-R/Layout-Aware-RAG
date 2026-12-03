@@ -19,3 +19,12 @@ data/logs/*
 !data/page_images/.gitkeep
 !data/assets/.gitkeep
 !data/logs/.gitkeep
+
+# Additional local envs and artifacts
+.venv311/
+.tmp_*.py
+web-ui/node_modules/
+web-ui/dist/
+web-ui/.vite/
+*.log
+
