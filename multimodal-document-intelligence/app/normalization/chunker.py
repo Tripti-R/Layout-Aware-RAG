@@ -11,14 +11,14 @@ def _sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.!?])\s+", text) if s]
 
 
-def split_long_text(text: str, max_chars: int) -> list[str]:
+def split_long_text(text: str, max_chars: int, overlap_chars: int = 0) -> list[str]:
     if len(text) <= max_chars:
         return [text]
     pieces, current = [], ""
     for sentence in _sentences(text):
         if current and len(current) + len(sentence) + 1 > max_chars:
             pieces.append(current)
-            current = ""
+            current = current[-overlap_chars:].strip() if overlap_chars else ""
         current = f"{current} {sentence}".strip()
     if current:
         pieces.append(current)
@@ -45,7 +45,13 @@ def split_table_markdown(markdown: str, max_chars: int) -> list[str]:
     return parts
 
 
-def build_chunks(blocks: list[dict], document_id: str, doc_title: str, max_chars: int = 1200) -> list[dict]:
+def build_chunks(
+    blocks: list[dict],
+    document_id: str,
+    doc_title: str,
+    max_chars: int = 1200,
+    overlap_chars: int = 120,
+) -> list[dict]:
     chunks: list[dict] = []
     buffer: list[dict] = []
 
@@ -64,13 +70,18 @@ def build_chunks(blocks: list[dict], document_id: str, doc_title: str, max_chars
             "boxes": [{"page": m["page"], "bbox": m["bbox"]} for m in members if m.get("bbox")],
             "element_ids": [i for m in members for i in m["element_ids"]],
             "image_file": next((m["image_file"] for m in members if m.get("image_file")), None),
+            "sentences": [
+                sentence
+                for member in members
+                for sentence in member.get("sentences", [])
+            ],
         })
 
     def flush():
         if not buffer:
             return
         body = "\n".join(b["text"] for b in buffer)
-        for piece in split_long_text(body, max_chars):
+        for piece in split_long_text(body, max_chars, overlap_chars):
             emit(piece, "text", buffer)
         buffer.clear()
 

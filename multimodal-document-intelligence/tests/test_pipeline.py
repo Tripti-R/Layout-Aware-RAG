@@ -62,6 +62,149 @@ def test_native_table_with_caption(processed):
     assert not loose
 
 
+def test_mission_overview_is_never_classified_as_author():
+    from app.layout.layout_analyzer import classify_block
+
+    block = {
+        "element_id": "p1_h",
+        "text": "Mission Overview",
+        "bbox": [45, 370, 180, 382],
+        "lines": [],
+    }
+
+    assert classify_block(block, 10.0, 792, 612, 1, [{"_classification": "paragraph"}]) == "section_heading"
+
+
+def test_adjacent_native_lines_merge_into_one_text_block():
+    from app.layout.layout_analyzer import merge_adjacent_text_blocks
+
+    blocks = [
+        {
+            "element_id": "p1_e1",
+            "text": "NASA’s Mars Science Laboratory mission set",
+            "bbox": [45.36, 170.22, 241.40, 182.04],
+            "lines": [],
+        },
+        {
+            "element_id": "p1_e2",
+            "text": "down a large, mobile laboratory",
+            "bbox": [45.36, 185.72, 237.11, 197.54],
+            "lines": [],
+        },
+        {
+            "element_id": "p1_e3",
+            "text": "Curiosity — at Gale Crater.",
+            "bbox": [45.36, 201.22, 229.86, 213.04],
+            "lines": [],
+        },
+        {
+            "element_id": "p1_e4",
+            "text": "A separate paragraph starts here.",
+            "bbox": [45.36, 230.22, 229.86, 242.04],
+            "lines": [],
+        },
+    ]
+
+    merged = merge_adjacent_text_blocks(blocks, 612, 10.0)
+
+    assert len(merged) == 2
+    assert merged[0]["text"] == (
+        "NASA’s Mars Science Laboratory mission set "
+        "down a large, mobile laboratory Curiosity — at Gale Crater."
+    )
+    assert merged[0]["source_block_ids"] == ["p1_e1", "p1_e2", "p1_e3"]
+
+
+def test_full_stop_keeps_following_sentence_in_separate_block():
+    from app.layout.layout_analyzer import merge_adjacent_text_blocks
+
+    blocks = [
+        {
+            "element_id": "p1_e1",
+            "text": "The rover landed in Gale Crater.",
+            "bbox": [45, 100, 240, 112],
+            "lines": [],
+        },
+        {
+            "element_id": "p1_e2",
+            "text": "It began a primary mission.",
+            "bbox": [45, 116, 240, 128],
+            "lines": [],
+        },
+    ]
+
+    merged = merge_adjacent_text_blocks(blocks, 612, 10.0)
+
+    assert len(merged) == 2
+    assert merged[0]["text"] == "The rover landed in Gale Crater."
+    assert merged[1]["text"] == "It began a primary mission."
+
+
+def test_hybrid_output_preserves_sentence_metadata():
+    from app.layout.layout_analyzer import split_sentence_boundaries
+
+    text = (
+        "NASA's rover landed in Gale Crater. "
+        "Within eight months, it met its objective."
+    )
+
+    assert split_sentence_boundaries(text) == [
+        "NASA's rover landed in Gale Crater.",
+        "Within eight months, it met its objective.",
+    ]
+
+
+def test_project_payload_is_not_emitted_by_default(processed):
+    from app.layout.semantic_grouper import group_document
+
+    root = processed["root"]
+    semantic = group_document(processed["layout"], output_path=root / "semantic.json")
+    data = json.loads(semantic.read_text(encoding="utf-8"))
+
+    assert all("projects" not in page for page in data["pages"])
+
+
+def test_hyphenation_normalization_preserves_legitimate_compounds():
+    from app.normalization.text import normalize_extracted_text
+
+    assert normalize_extracted_text("environ-\nment") == "environment"
+    assert normalize_extracted_text("X-\nray") == "X-ray"
+    assert normalize_extracted_text("Rocker-bogie suspension") == "Rocker-bogie suspension"
+    assert normalize_extracted_text("environ\u00adment") == "environment"
+    assert normalize_extracted_text("Sta\u200btion") == "Station"
+    assert normalize_extracted_text("steer it self") == "steer itself"
+    assert normalize_extracted_text("fol lowed") == "followed"
+    assert normalize_extracted_text("Landing. measurements") == "Landing. Measurements"
+    assert normalize_extracted_text("20 ki lometers") == "20 kilometers"
+    assert normalize_extracted_text("Curi osity") == "Curiosity"
+    assert normalize_extracted_text("as tronaut") == "astronaut"
+    assert normalize_extracted_text("character izes") == "characterizes"
+    from app.normalization.text import join_fragmented_words
+    assert join_fragmented_words("environment and environ", "ment of Mars") == "environment and environment of Mars"
+    assert join_fragmented_words("Mission set", "down") == "Mission set down"
+
+
+def test_chunk_overlap_preserves_traceable_metadata():
+    from app.normalization.chunker import build_chunks
+
+    blocks = [
+        {
+            "type": "paragraph",
+            "text": "A" * 700 + ". " + "B" * 700,
+            "page": 1,
+            "bbox": [0, 0, 100, 20],
+            "section": "Results",
+            "element_ids": ["p1"],
+        }
+    ]
+    chunks = build_chunks(blocks, "doc1", "Test document", max_chars=500, overlap_chars=50)
+
+    assert len(chunks) >= 2
+    assert all(chunk["document_id"] == "doc1" for chunk in chunks)
+    assert all(chunk["section"] == "Results" for chunk in chunks)
+    assert all(chunk["element_ids"] == ["p1"] for chunk in chunks)
+
+
 def test_bullets_become_list_items(processed):
     items = [e for e in _elements(_layout(processed), 3) if e["type"] == "list_item"]
     assert [i["text"] for i in items] == [
@@ -78,6 +221,7 @@ def test_vector_chart_and_embedded_image_become_figures(processed):
     assert len(fig_p3) == 1 and fig_p3[0]["figure_source"] == "embedded_image"
     caption = next(e for e in _elements(layout, 2) if e["type"] == "figure_caption")
     assert fig_p2[0]["caption_element_id"] == caption["element_id"]
+    assert 0.0 <= fig_p2[0]["caption_match_confidence"] <= 1.0
 
 
 def test_scanned_page_is_ocrd(processed):

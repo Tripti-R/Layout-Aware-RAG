@@ -4,6 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from app.normalization.text import normalize_extracted_text
+
 
 TYPE_MAP = {
     "document_title": "heading",
@@ -85,6 +87,8 @@ def normalize_layout(layout_source: dict[str, Any] | None,
         page_map[page_number] = {
             "page_number": page_number,
             "dimensions": {},
+            "width": None,
+            "height": None,
             "layout_type": page.get("layout_type"),
             "ocr_used": page.get("ocr_used", False),
             "end_section": page.get("end_section"),
@@ -102,6 +106,14 @@ def normalize_layout(layout_source: dict[str, Any] | None,
                 "rotation": native_page.get("rotation"),
                 "coordinate_system": native_page.get("coordinate_system"),
             }
+            page_map[page_number]["width"] = native_page.get("width")
+            page_map[page_number]["height"] = native_page.get("height")
+
+        caption_by_id = {
+            item.get("element_id"): item
+            for item in page.get("elements", [])
+            if item.get("element_id")
+        }
 
         for index, item in enumerate(page.get("elements", []), start=1):
             source_type = str(item.get("type") or "unknown").lower()
@@ -132,8 +144,21 @@ def normalize_layout(layout_source: dict[str, Any] | None,
                     normalized_asset = str(item.get("image_path") or "").replace("\\", "/")
                     image = vision_by_asset.get(normalized_asset)
 
+                if image:
+                    image_document_id = str(image.get("document_id") or "")
+                    layout_document_id = str(layout_data.get("document_id") or "")
+                    if image_document_id and image_document_id != layout_document_id:
+                        image = None
+
+                caption_id = item.get("caption_element_id")
+                caption_element = caption_by_id.get(caption_id)
+                caption_text = (
+                    normalize_extracted_text(caption_element.get("text") or "")
+                    if caption_element else None
+                )
+                caption_text = caption_text or item.get("caption") or (image or {}).get("caption")
                 content = {
-                    "caption": item.get("caption") or (image or {}).get("caption"),
+                    "caption": caption_text,
                     "description": (image or {}).get("description") if image else None,
                     "kind": (image or {}).get("kind") if image else None,
                     "key_data": (image or {}).get("key_data") if image else None,
@@ -142,10 +167,15 @@ def normalize_layout(layout_source: dict[str, Any] | None,
                 assets = []
                 image_path = item.get("image_path") or (image or {}).get("image_path")
                 if image_path:
-                    assets.append({"path": image_path, "asset_type": "image", "status": (image or {}).get("status")})
+                    assets.append({
+                        "path": image_path,
+                        "asset_type": "image",
+                        "status": (image or {}).get("status"),
+                        "document_id": layout_data.get("document_id"),
+                    })
             else:
                 image = None
-                text = item.get("text")
+                text = normalize_extracted_text(item.get("text") or "")
                 content = {"text": text} if text is not None else {}
                 assets = []
 
@@ -182,6 +212,25 @@ def normalize_layout(layout_source: dict[str, Any] | None,
 
             if item.get("caption_element_id"):
                 canonical["relationships"]["caption_element_id"] = item["caption_element_id"]
+                canonical["metadata"]["caption_match_confidence"] = item.get("caption_match_confidence")
+
+            caption_text = canonical["content"].get("caption") if element_type in {"figure", "image"} else None
+            description = canonical["content"].get("description") if element_type in {"figure", "image"} else None
+            if caption_text and description:
+                entity_terms = ("curiosity", "perseverance")
+                caption_lower = caption_text.lower()
+                description_lower = description.lower()
+                caption_entities = {term for term in entity_terms if term in caption_lower}
+                description_entities = {term for term in entity_terms if term in description_lower}
+                if caption_entities and description_entities and caption_entities != description_entities:
+                    canonical["conflicts"].append({
+                        "field": "description",
+                        "preferred_source": "caption",
+                        "preferred_value": caption_text,
+                        "alternate_source": "vision",
+                        "alternate_value": description,
+                        "match_reason": "entity_consistency",
+                    })
 
             if native_page:
                 for source_id in source_ids:

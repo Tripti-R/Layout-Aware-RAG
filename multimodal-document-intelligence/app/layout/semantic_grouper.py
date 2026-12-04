@@ -156,17 +156,12 @@ def group_projects(elements):
 
 
 def group_page(page):
-    elements = page.get("elements", [])
-
-    projects = group_projects(elements)
-
     return {
         "page_number": page["page_number"],
-        "projects": projects,
     }
 
 
-def group_document(input_path, output_path=None):
+def group_document(input_path, output_path=None, include_projects=False):
     input_path = Path(input_path)
 
     with input_path.open("r", encoding="utf-8") as file:
@@ -176,6 +171,10 @@ def group_document(input_path, output_path=None):
         group_page(page)
         for page in document.get("pages", [])
     ]
+
+    if include_projects:
+        for page, grouped in zip(document.get("pages", []), grouped_pages):
+            grouped["projects"] = group_projects(page.get("elements", []))
 
     result = {
         "document_id": document.get("document_id"),
@@ -214,7 +213,7 @@ def group_document(input_path, output_path=None):
     for page in grouped_pages:
         print(f"\nPage {page['page_number']}")
 
-        for index, project in enumerate(page["projects"], start=1):
+        for index, project in enumerate(page.get("projects", []), start=1):
             print(f"\nProject {index}: {project['title']}")
             print(f"Domains: {project['domains']}")
             print(f"Repository: {project['repository']}")

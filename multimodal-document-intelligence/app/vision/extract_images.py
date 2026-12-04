@@ -183,6 +183,7 @@ def extract_images(
 
     payload: dict[str, Any] = {
         "document_id": document_id,
+        "vision_model": settings.vision_model,
         "layout_path": str(layout_path),
         "output_path": str(output_path),
         "images": [],
@@ -210,6 +211,7 @@ def extract_images(
             result: dict[str, Any] = {
                 "element_id": element_id,
                 "element_type": element_type,
+                "vision_model": settings.vision_model,
                 "page_number": page_number,
                 "bbox": bbox,
                 "image_path": original_path,

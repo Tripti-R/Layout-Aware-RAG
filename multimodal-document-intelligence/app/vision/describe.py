@@ -65,7 +65,11 @@ def describe_figure(
         return None
 
     png = crop_region(pdf_path, page_number, bbox, dpi=settings.pdf_render_dpi)
-    key = hashlib.sha1(png).hexdigest()[:16]
+    cache_identity = (
+        f"{pdf_path.stem}:{settings.vision_model}:"
+        f"{hashlib.sha1(png).hexdigest()}"
+    )
+    key = hashlib.sha1(cache_identity.encode("utf-8")).hexdigest()[:16]
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     json_file = cache_dir / f"{key}.json"
@@ -74,10 +78,12 @@ def describe_figure(
 
     if json_file.exists():
         data = json.loads(json_file.read_text(encoding="utf-8"))
+        data.setdefault("vision_model", settings.vision_model)
     else:
         caption_hint = f"Its caption is: {caption!r}. " if caption else ""
         raw = describe_image(png, PROMPT.format(caption=caption_hint))
         data = parse_model_json(raw)
+        data["vision_model"] = settings.vision_model
         json_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
     if data["kind"] == "logo":

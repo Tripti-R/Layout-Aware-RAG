@@ -107,6 +107,20 @@ def test_reading_order_uses_layout_array_and_preserves_page(tmp_path):
     assert warnings == []
 
 
+def test_reading_order_merges_continuous_paragraph_fragments():
+    elements = [
+        {"element_id": "p1_a", "page_number": 1, "type": "paragraph", "bbox": [10, 40, 200, 50], "content": {"text": "NASA mission set"}, "source_ids": ["a"], "provenance": []},
+        {"element_id": "p1_b", "page_number": 1, "type": "paragraph", "bbox": [10, 54, 200, 64], "content": {"text": "down a laboratory"}, "source_ids": ["b"], "provenance": []},
+    ]
+    page_map = {1: {"layout_type": "single_column", "width": 612, "elements": []}}
+
+    ordered, warnings = reconstruct_reading_order(elements, page_map)
+
+    assert len(ordered) == 1
+    assert ordered[0]["content"]["text"] == "NASA mission set down a laboratory"
+    assert ordered[0]["source_ids"] == ["a", "b"]
+
+
 def test_supplementary_source_is_not_made_primary(tmp_path):
     source_path = tmp_path / "unstructured.json"
     data = {"elements": [{"type": "NarrativeText", "text": "Supplemental text", "metadata": {"page_number": 1, "coordinates": {"points": [[10, 10], [100, 30]]}}}]}

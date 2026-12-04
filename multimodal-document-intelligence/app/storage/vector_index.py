@@ -38,7 +38,13 @@ def build_index(document_id: str, blocks_path: Path) -> Path:
     title_block = next((b for b in blocks if b["type"] == "document_title"), None)
     doc_title = title_block["text"].lstrip("# ").strip() if title_block else document_id
 
-    chunks = build_chunks(blocks, document_id, doc_title, settings.chunk_max_chars)
+    chunks = build_chunks(
+        blocks,
+        document_id,
+        doc_title,
+        settings.chunk_max_chars,
+        settings.chunk_overlap_chars,
+    )
     if not chunks:
         raise ValueError("No chunks produced; the document has no extractable content")
 

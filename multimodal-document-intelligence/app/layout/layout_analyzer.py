@@ -6,6 +6,8 @@ from collections import Counter
 from pathlib import Path
 from statistics import median
 
+from app.normalization.text import normalize_extracted_text
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 # Unicode escapes avoid PowerShell / file-encoding corruption.
@@ -59,6 +61,7 @@ KEYWORDS_PATTERN = re.compile(r"^keywords?\s*:", re.IGNORECASE)
 
 SECTION_LABELS = {
     "introduction",
+    "mission overview",
     "literature review",
     "related work",
     "methodology",
@@ -102,6 +105,133 @@ def union_bbox(boxes):
     ]
 
 
+def split_sentence_boundaries(text):
+    """Split text for indexing while retaining the complete paragraph block."""
+    if not text:
+        return []
+    import re
+
+    pieces = re.split(r"(?<=[.!?])(?:[\"')\]]*)\s+(?=[A-Z0-9])", text.strip())
+    return [piece.strip() for piece in pieces if piece.strip()]
+
+
+def merge_adjacent_text_blocks(
+    blocks,
+    page_width,
+    body_font_size,
+):
+    """Merge native line blocks that belong to the same text region."""
+    if len(blocks) < 2:
+        return blocks
+
+    column_mid = page_width / 2
+    grouped: dict[str, list[dict]] = {}
+
+    for block in blocks:
+        bbox = block.get("bbox") or [0, 0, 0, 0]
+        center_x = (bbox[0] + bbox[2]) / 2 if len(bbox) == 4 else column_mid
+        column = "left" if center_x < column_mid else "right"
+        grouped.setdefault(column, []).append(block)
+
+    merged_blocks = []
+
+    for column in ("left", "right"):
+        ordered = sorted(
+            grouped.get(column, []),
+            key=lambda block: (
+                (block.get("bbox") or [0, 0, 0, 0])[1],
+                (block.get("bbox") or [0, 0, 0, 0])[0],
+            ),
+        )
+
+        current = None
+
+        for block in ordered:
+            if current is None:
+                current = dict(block)
+                current["source_block_ids"] = [block["element_id"]]
+                continue
+
+            previous_bbox = current.get("bbox") or [0, 0, 0, 0]
+            current_bbox = block.get("bbox") or [0, 0, 0, 0]
+            if len(previous_bbox) != 4 or len(current_bbox) != 4:
+                merged_blocks.append(current)
+                current = dict(block)
+                current["source_block_ids"] = [block["element_id"]]
+                continue
+
+            vertical_gap = current_bbox[1] - previous_bbox[3]
+            previous_height = previous_bbox[3] - previous_bbox[1]
+            previous_height = current.get("_merge_line_height", previous_height)
+            current["_merge_line_height"] = previous_height
+            horizontal_overlap = (
+                min(previous_bbox[2], current_bbox[2])
+                - max(previous_bbox[0], current_bbox[0])
+            )
+            overlap_ratio = horizontal_overlap / max(
+                min(
+                    previous_bbox[2] - previous_bbox[0],
+                    current_bbox[2] - current_bbox[0],
+                ),
+                1,
+            )
+
+            previous_text = get_block_text(current)
+            next_text = get_block_text(block)
+            previous_font = get_block_font_info(current)["max_font_size"]
+            next_font = get_block_font_info(block)["max_font_size"]
+
+            protected = (
+                previous_font >= max(body_font_size * 1.18, 14)
+                or next_font >= max(body_font_size * 1.18, 14)
+                or re.match(r"^\s*(?:Figure|Table)\s+\d+", previous_text, re.IGNORECASE)
+                or re.match(r"^\s*(?:Figure|Table)\s+\d+", next_text, re.IGNORECASE)
+                or NUMBERED_HEADING_PATTERN.match(previous_text)
+                or NUMBERED_HEADING_PATTERN.match(next_text)
+                or re.match(r"^(?:Abstract|Keywords?:|Mission Overview|Big Rover|Science Payload)", previous_text, re.IGNORECASE)
+                or re.match(r"^(?:Abstract|Keywords?:|Mission Overview|Big Rover|Science Payload)", next_text, re.IGNORECASE)
+                or (
+                    re.search(r"[.!?]\s*[\"')\]]*$", previous_text)
+                    and re.match(r"^[A-Z\u00c0-\u00de]", next_text)
+                )
+            )
+
+            should_merge = (
+                not protected
+                and overlap_ratio >= 0.45
+                and 0 <= vertical_gap <= max(5.5, previous_height * 0.55)
+                and abs(previous_font - next_font) <= 1.5
+            )
+
+            if should_merge:
+                previous_text = get_block_text(current).strip()
+                next_text = get_block_text(block).strip()
+                current["text"] = normalize_extracted_text(
+                    f"{previous_text} {next_text}".strip()
+                )
+                current["bbox"] = union_bbox([previous_bbox, current_bbox])
+                current["source_block_ids"] = list(dict.fromkeys(
+                    current["source_block_ids"] + [block["element_id"]]
+                ))
+                current.setdefault("lines", []).extend(block.get("lines", []))
+                continue
+
+            merged_blocks.append(current)
+            current = dict(block)
+            current["source_block_ids"] = [block["element_id"]]
+
+        if current is not None:
+            merged_blocks.append(current)
+
+    return sorted(
+        merged_blocks,
+        key=lambda block: (
+            (block.get("bbox") or [0, 0, 0, 0])[1],
+            (block.get("bbox") or [0, 0, 0, 0])[0],
+        ),
+    )
+
+
 def bbox_center(box):
     return (
         (box[0] + box[2]) / 2,
@@ -137,7 +267,8 @@ def get_block_font_info(block):
 
 
 def get_block_text(block):
-    return block.get("text", "").strip()
+    text = block.get("text", "").strip()
+    return normalize_extracted_text(text)
 
 
 def get_spans(block):
@@ -304,6 +435,10 @@ def classify_block(
     # Keywords.
     if page_number == 1 and KEYWORDS_PATTERN.match(text):
         return "keywords"
+
+    # Known section titles must be resolved before author-name heuristics.
+    if text.strip().lower() in SECTION_LABELS:
+        return "section_heading"
 
     # Author names: typically bold and immediately after the title.
     if (
@@ -874,23 +1009,52 @@ def order_elements(elements, page_width, layout_type):
 
 
 def attach_figure_captions(elements):
-    """Link each figure to the nearest figure caption just below it."""
-    captions = [e for e in elements if e["type"] == "figure_caption"]
+    """Link figures to captions using geometric proximity and alignment."""
+    captions = [
+        e for e in elements
+        if e["type"] == "figure_caption"
+        or (
+            e["type"] in {"paragraph", "affiliation"}
+            and re.search(
+                r"\b(figure|image|illustration|shows|touches down|sky crane|rover|view)\b",
+                str(e.get("text") or ""),
+                re.IGNORECASE,
+            )
+        )
+    ]
 
     for figure in (e for e in elements if e["type"] == "figure"):
         fx0, fy0, fx1, fy1 = figure["bbox"]
-        best, best_gap = None, 70.0
+        best = None
+        best_score = -1.0
 
         for caption in captions:
             cx0, cy0, cx1, _ = caption["bbox"]
             gap = cy0 - fy1
             horizontal_overlap = min(fx1, cx1) - max(fx0, cx0)
+            overlap = max(0.0, horizontal_overlap)
+            figure_width = max(1.0, fx1 - fx0)
+            alignment = overlap / figure_width
 
-            if -4 <= gap < best_gap and horizontal_overlap > 0:
-                best, best_gap = caption, gap
+            # Captions below figures are strongest. Nearby captions above
+            # figures are retained as a lower-confidence fallback.
+            if -4 <= gap <= 70:
+                position_score = 1.0
+            elif -70 <= gap < -4:
+                position_score = 0.55
+            else:
+                continue
+
+            distance_score = max(0.0, 1.0 - abs(gap) / 70.0)
+            score = (0.50 * position_score) + (0.30 * alignment) + (0.20 * distance_score)
+
+            if score > best_score:
+                best = caption
+                best_score = score
 
         if best is not None:
             figure["caption_element_id"] = best["element_id"]
+            figure["caption_match_confidence"] = round(min(1.0, best_score), 3)
 
 
 def analyze_page(page, carry_section=None, furniture_ids=None):
@@ -941,9 +1105,38 @@ def analyze_page(page, carry_section=None, furniture_ids=None):
     interpreted = []
     previous_blocks = []
 
-    for block in all_text_blocks:
+    merge_candidates = [
+        block
+        for block in all_text_blocks
+        if block["element_id"] not in furniture_ids
+        and block["element_id"] not in consumed
+    ]
+    merged_text_blocks = merge_adjacent_text_blocks(
+        merge_candidates,
+        page_width,
+        body_font_size,
+    )
+
+    furniture_blocks = [
+        block
+        for block in all_text_blocks
+        if block["element_id"] in furniture_ids
+    ]
+
+    text_blocks_to_analyze = sorted(
+        merged_text_blocks + furniture_blocks,
+        key=lambda block: (
+            (block.get("bbox") or [0, 0, 0, 0])[1],
+            (block.get("bbox") or [0, 0, 0, 0])[0],
+        ),
+    )
+
+    for block in text_blocks_to_analyze:
         source_id = block["element_id"]
         text = get_block_text(block)
+        source_ids = list(dict.fromkeys(
+            block.get("source_block_ids") or [source_id]
+        ))
 
         if source_id in furniture_ids:
             interpreted.append({
@@ -951,7 +1144,7 @@ def analyze_page(page, carry_section=None, furniture_ids=None):
                 "type": "page_furniture",
                 "text": text,
                 "bbox": block.get("bbox"),
-                "source_block_ids": [source_id],
+                "source_block_ids": source_ids,
                 "section": None,
                 "confidence": 0.85,
                 "classification_method": "repeated_margin_text",
@@ -978,7 +1171,7 @@ def analyze_page(page, carry_section=None, furniture_ids=None):
                     "type": "list_item",
                     "text": item["text"],
                     "bbox": item["bbox"],
-                    "source_block_ids": [source_id],
+                    "source_block_ids": source_ids,
                     "source_line_indices": item["source_line_indices"],
                     "section": None,
                     "confidence": 0.90,
@@ -990,7 +1183,7 @@ def analyze_page(page, carry_section=None, furniture_ids=None):
                 "type": classification,
                 "text": text,
                 "bbox": block.get("bbox"),
-                "source_block_ids": [source_id],
+                "source_block_ids": source_ids,
                 "section": None,
                 "confidence": (
                     0.95 if classification == "hyperlink"

@@ -38,12 +38,13 @@ class Settings(BaseSettings):
     # nomic-embed-text expects these prefixes. Set both to "" for models that do not.
     embedding_doc_prefix: str = "search_document: "
     embedding_query_prefix: str = "search_query: "
-    vision_model: str = "qwen3-vl:8b-instruct"
+    vision_model: str = "nemotron-3.5-bolt:e4b"
     enable_vlm: bool = True          # describe figures with the vision model
     vlm_min_figure_pt: float = 40.0  # ignore figures smaller than this (points)
 
     # Chunking
     chunk_max_chars: int = 1200
+    chunk_overlap_chars: int = 120
 
     # API
     cors_origins: list[str] = [

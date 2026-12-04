@@ -256,8 +256,8 @@ export default function App() {
                         <div className="outPath"><code>{reconstructionRun.processing.output_path}</code></div>
                       </div>
                       <div className="outActions">
-                        <button className="btnSmall" onClick={() => navigator.clipboard.writeText(reconstructionRun.processing.output_path)}>Copy</button>
-                        <button className="btnSmall" onClick={() => setViewer({ open: true, title: reconstructionRun.processing.output_path, content: pretty(reconstructionRun) })}>View</button>
+                        <button type="button" className="btnSmall" aria-label="Copy canonical document path" onClick={() => navigator.clipboard.writeText(reconstructionRun.processing.output_path)}>Copy</button>
+                        <button type="button" className="btnSmall" aria-label="View canonical document" onClick={() => setViewer({ open: true, title: reconstructionRun.processing.output_path, content: pretty(reconstructionRun) })}>View</button>
                       </div>
                     </div>
                   </div>
@@ -292,8 +292,8 @@ export default function App() {
                   <div className="outPath"><code>{imageRun.output.relative_path}</code></div>
                 </div>
                 <div className="outActions">
-                  <button className="btnSmall" onClick={() => navigator.clipboard.writeText(imageRun.output.relative_path)}>Copy</button>
-                  <button className="btnSmall" onClick={() => openFile(imageRun.output)}>View</button>
+                  <button type="button" className="btnSmall" aria-label="Copy image details path" onClick={() => navigator.clipboard.writeText(imageRun.output.relative_path)}>Copy</button>
+                  <button type="button" className="btnSmall" aria-label="View image details" onClick={() => openFile(imageRun.output)}>View</button>
                 </div>
               </div>
             </div>
@@ -385,10 +385,10 @@ export default function App() {
                           <div className="outPath"><code>{o.relative_path}</code></div>
                         </div>
                         <div className="outActions">
-                          <button className="btnSmall" onClick={() => navigator.clipboard.writeText(o.relative_path)}>
+                          <button type="button" className="btnSmall" aria-label="Copy extractor output path" onClick={() => navigator.clipboard.writeText(o.relative_path)}>
                             Copy
                           </button>
-                          <button className="btnSmall" onClick={() => openFile(o)}>
+                          <button type="button" className="btnSmall" aria-label="View extractor output" onClick={() => openFile(o)}>
                             View
                           </button>
                         </div>

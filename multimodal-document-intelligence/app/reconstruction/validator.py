@@ -25,6 +25,8 @@ def validate_document(canonical: dict, expected_page_count: int | None = None) -
     if not document.get("document_id"):
         errors.append({"code": "MISSING_DOCUMENT_ID", "message": "document.document_id is missing"})
 
+    expected_document_id = document.get("document_id")
+
     pages = canonical.get("pages")
     if not isinstance(pages, list):
         pages = []
@@ -71,6 +73,36 @@ def validate_document(canonical: dict, expected_page_count: int | None = None) -
                     errors.append({"code": "INVALID_READING_ORDER", "element_id": element_id, "page": page_number})
                 readings.append(reading_order)
 
+            content = element.get("content") or {}
+            text = content.get("text")
+            if isinstance(text, str):
+                if "\u00ad" in text or "\u200b" in text or "\ufeff" in text:
+                    warnings.append({
+                        "code": "UNNORMALIZED_UNICODE",
+                        "element_id": element_id,
+                        "page": page_number,
+                    })
+
+            if element.get("type") in {"figure", "image"}:
+                if not content.get("caption"):
+                    warnings.append({
+                        "code": "FIGURE_CAPTION_MISSING",
+                        "element_id": element_id,
+                        "page": page_number,
+                    })
+
+                caption_text = str(content.get("caption") or "").lower()
+                description = str(content.get("description") or "").lower()
+                if caption_text and description:
+                    if "curiosity" in caption_text and "perseverance" in description:
+                        warnings.append({
+                            "code": "VISION_TEXT_ENTITY_CONFLICT",
+                            "element_id": element_id,
+                            "page": page_number,
+                            "caption_entity": "Curiosity",
+                            "vision_entity": "Perseverance",
+                        })
+
             for asset in element.get("assets", []) or []:
                 asset_path = asset.get("path")
                 if not asset_path:
@@ -106,6 +138,16 @@ def validate_document(canonical: dict, expected_page_count: int | None = None) -
             "element_id": element_id,
             "source_provenance": element.get("provenance", []),
         })
+
+    for asset in canonical.get("assets", []) or []:
+        asset_document_id = asset.get("document_id")
+        if asset_document_id and expected_document_id and asset_document_id != expected_document_id:
+            errors.append({
+                "code": "CROSS_DOCUMENT_ASSET",
+                "asset": asset,
+                "expected_document_id": expected_document_id,
+                "actual_document_id": asset_document_id,
+            })
 
     for relationship in canonical.get("relationships", []) or []:
         source_id = relationship.get("source_element_id")

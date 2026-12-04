@@ -87,20 +87,23 @@ class SourceDiscovery:
         candidates["unstructured"] = sorted(set(candidates["unstructured"]), key=lambda p: str(p).lower())
         candidates["marker"] = sorted(set(candidates["marker"]), key=lambda p: str(p).lower())
 
-        # Vision files carry layout_path, which is the strongest cross-tool match.
+        # Vision files are document-scoped. Accept only the exact layout path;
+        # do not fall back to filename fragments or shared element IDs.
         vision_matches: list[Path] = []
         if layout_path:
             for vision_path in self._find(["**/*_image_details.json"]):
                 try:
                     vision_data = json.loads(vision_path.read_text(encoding="utf-8"))
                     vision_layout = str(vision_data.get("layout_path") or "")
-                    source_stem = Path(source_name).stem if source_name else ""
-                    underscore_parts = [part for part in source_stem.split("_") if part]
-                    searchable_name = next((part for part in underscore_parts if "-" in part), source_stem)
-                    if (layout_path.name in vision_layout
-                        or source_name and source_name in vision_layout
-                        or searchable_name and searchable_name.lower() in vision_layout.lower()
-                        or searchable_name and searchable_name.lower() in str(vision_path).lower()):
+                    actual_document_id = str(vision_data.get("document_id") or "")
+                    if (
+                        vision_layout
+                        and Path(vision_layout).resolve() == layout_path.resolve()
+                        and (
+                            not actual_document_id
+                            or actual_document_id == self.document_id
+                        )
+                    ):
                         vision_matches.append(vision_path)
                 except (OSError, json.JSONDecodeError):
                     continue
