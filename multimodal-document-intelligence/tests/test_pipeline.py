@@ -205,6 +205,37 @@ def test_chunk_overlap_preserves_traceable_metadata():
     assert all(chunk["element_ids"] == ["p1"] for chunk in chunks)
 
 
+def test_text_only_chunks_exclude_figures():
+    from app.normalization.chunker import build_text_chunks
+
+    blocks = [
+        {
+            "type": "paragraph",
+            "text": "A text paragraph.",
+            "page": 1,
+            "bbox": [0, 0, 100, 20],
+            "section": "Introduction",
+            "element_ids": ["p1"],
+            "sentences": ["A text paragraph."],
+        },
+        {
+            "type": "figure",
+            "text": "[Figure, page 1, photo] A rover image.",
+            "page": 1,
+            "bbox": [0, 20, 100, 100],
+            "section": "Introduction",
+            "element_ids": ["f1"],
+        },
+    ]
+
+    chunks = build_text_chunks(blocks, "doc1", "Test document")
+
+    assert len(chunks) == 1
+    assert chunks[0]["chunk_type"] == "text"
+    assert "rover image" not in chunks[0]["text"]
+    assert chunks[0]["sentences"] == ["A text paragraph."]
+
+
 def test_bullets_become_list_items(processed):
     items = [e for e in _elements(_layout(processed), 3) if e["type"] == "list_item"]
     assert [i["text"] for i in items] == [

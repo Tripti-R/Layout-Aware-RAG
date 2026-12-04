@@ -1,5 +1,5 @@
 ﻿import React, { useEffect, useMemo, useState } from "react";
-import { fetchResult, listDocuments, processImages, processPdf, reconstructDocument, searchDocument } from "./api.js";
+import { buildTextIndex, fetchResult, listDocuments, processImages, processPdf, reconstructDocument, searchDocument } from "./api.js";
 
 const TOOLS = [
   { id: "docling", label: "Docling" },
@@ -40,6 +40,9 @@ export default function App() {
   const [hits, setHits] = useState([]);
   const [searchError, setSearchError] = useState(null);
   const [searching, setSearching] = useState(false);
+  const [textIndexBusy, setTextIndexBusy] = useState(false);
+  const [textIndexRun, setTextIndexRun] = useState(null);
+  const [textIndexError, setTextIndexError] = useState(null);
 
   async function refreshDocs() {
     try {
@@ -134,6 +137,26 @@ export default function App() {
     }
   }
 
+  async function runTextIndexing() {
+    const documentId = runs.pymupdf?.document_id;
+    if (!documentId) {
+      setTextIndexError("Run PyMuPDF first to create unified text blocks.");
+      return;
+    }
+
+    setTextIndexBusy(true);
+    setTextIndexError(null);
+    try {
+      setTextIndexRun(await buildTextIndex(documentId));
+      await refreshDocs();
+    } catch (err) {
+      setTextIndexRun(null);
+      setTextIndexError(err.message || String(err));
+    } finally {
+      setTextIndexBusy(false);
+    }
+  }
+
   async function openFile(output) {
     try {
       const res = await fetchResult(output.relative_path);
@@ -189,6 +212,88 @@ export default function App() {
             </button>
           ))}
         </div>
+      </section>
+
+      <section className="card">
+        <div className="cardTitle">
+          <h2>Text Chunks &amp; Embeddings</h2>
+          <code className="muted">text only · nomic-embed-text</code>
+        </div>
+
+        <div className="toolbar">
+          <button
+            className="btn"
+            disabled={!runs.pymupdf || textIndexBusy}
+            onClick={runTextIndexing}
+          >
+            {textIndexBusy ? "Building text index..." : "Get Text Chunks & Embeddings"}
+          </button>
+        </div>
+
+        {!runs.pymupdf ? (
+          <div className="hint">Run PyMuPDF first to create unified text blocks.</div>
+        ) : null}
+        {textIndexError ? <div className="error">{textIndexError}</div> : null}
+
+        {textIndexRun ? (
+          <>
+            <div className="hitMeta">
+              {textIndexRun.meta.chunk_count} text chunks · {textIndexRun.meta.dimension}-dim embeddings · text blocks only
+            </div>
+
+            <div className="chunkGrid">
+              {textIndexRun.chunks.map((chunk) => (
+                <div className="chunkCard" key={chunk.chunk_id}>
+                  <div className="hitMeta">
+                    <strong>Text chunk</strong> · page {chunk.page_start}
+                    {chunk.page_end !== chunk.page_start ? `-${chunk.page_end}` : ""}
+                    {chunk.section ? ` · ${chunk.section}` : ""}
+                  </div>
+                  <pre className="hitText">{chunk.text}</pre>
+                  {chunk.sentences?.length ? (
+                    <details className="sentenceDetails">
+                      <summary>{chunk.sentences.length} sentences</summary>
+                      <ol>
+                        {chunk.sentences.map((sentence, index) => (
+                          <li key={`${chunk.chunk_id}-sentence-${index}`}>{sentence}</li>
+                        ))}
+                      </ol>
+                    </details>
+                  ) : null}
+                  <div className="outActions">
+                    <button
+                      type="button"
+                      className="btnSmall"
+                      onClick={() => navigator.clipboard.writeText(chunk.text)}
+                    >
+                      Copy text
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="outputs">
+              {Object.entries(textIndexRun.paths).map(([name, path]) => (
+                <div className="outputRow" key={name}>
+                  <div className="outMeta">
+                    <div className="outName"><strong>text_{name}</strong></div>
+                    <div className="outPath"><code>{path}</code></div>
+                  </div>
+                  <div className="outActions">
+                    <button
+                      type="button"
+                      className="btnSmall"
+                      onClick={() => navigator.clipboard.writeText(path)}
+                    >
+                      Copy
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        ) : null}
       </section>
 
       <section className="card">

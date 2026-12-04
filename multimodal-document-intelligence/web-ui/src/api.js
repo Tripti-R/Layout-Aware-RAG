@@ -48,6 +48,19 @@ export async function reconstructDocument(documentId) {
   return data;
 }
 
+export async function buildTextIndex(documentId) {
+  const res = await fetch(
+    `${apiBase()}/api/build-text-index/${encodeURIComponent(documentId)}`,
+    { method: "POST" }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = data?.detail || `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
 export async function fetchResult(relativePath) {
   const url = new URL(`${apiBase()}/api/result`);
   url.searchParams.set("relative_path", relativePath);

@@ -69,6 +69,55 @@ def build_index(document_id: str, blocks_path: Path) -> Path:
     return out
 
 
+def build_text_index(document_id: str, blocks_path: Path) -> Path:
+    """Build only text embeddings and text chunk metadata."""
+    from app.normalization.chunker import build_text_chunks
+
+    blocks = json.loads(Path(blocks_path).read_text(encoding="utf-8"))
+    title_block = next((b for b in blocks if b["type"] == "document_title"), None)
+    doc_title = title_block["text"].lstrip("# ").strip() if title_block else document_id
+
+    chunks = build_text_chunks(
+        blocks,
+        document_id,
+        doc_title,
+        settings.chunk_max_chars,
+        settings.chunk_overlap_chars,
+    )
+    if not chunks:
+        raise ValueError("No text chunks produced")
+
+    vectors: list[list[float]] = []
+    for start in range(0, len(chunks), BATCH_SIZE):
+        batch = [
+            settings.embedding_doc_prefix + chunk["text"]
+            for chunk in chunks[start:start + BATCH_SIZE]
+        ]
+        vectors.extend(embed(batch))
+
+    matrix = _normalise(np.asarray(vectors, dtype="float32"))
+    out = _index_dir(document_id)
+    out.mkdir(parents=True, exist_ok=True)
+    np.save(out / "text_vectors.npy", matrix)
+    (out / "text_chunks.json").write_text(
+        json.dumps(chunks, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (out / "text_meta.json").write_text(
+        json.dumps({
+            "document_id": document_id,
+            "embedding_model": settings.embedding_model,
+            "dimension": int(matrix.shape[1]),
+            "chunk_count": len(chunks),
+            "chunk_types": {"text": len(chunks)},
+            "index_type": "text_only",
+        }, indent=2),
+        encoding="utf-8",
+    )
+    logger.info("indexed %s text-only chunks for %s", len(chunks), document_id)
+    return out
+
+
 def list_indexed_documents() -> list[dict]:
     root = resolve_path(settings.vectors_dir)
     if not root.exists():

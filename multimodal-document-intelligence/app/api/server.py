@@ -229,6 +229,39 @@ def list_documents() -> dict[str, Any]:
     return {"documents": list_indexed_documents()}
 
 
+@app.post("/api/build-text-index/{document_id}")
+def build_text_index_api(document_id: str) -> dict[str, Any]:
+    """Create and return a text-only chunk and embedding index."""
+    from app.core.ollama import OllamaError
+    from app.storage.vector_index import build_text_index
+
+    blocks_path = resolve_path(settings.unified_dir) / document_id / "blocks.json"
+    if not blocks_path.exists():
+        raise HTTPException(status_code=404, detail="Unified blocks JSON not found")
+
+    try:
+        index_dir = build_text_index(document_id, blocks_path)
+        import json
+        meta = json.loads((index_dir / "text_meta.json").read_text(encoding="utf-8"))
+        chunks = json.loads((index_dir / "text_chunks.json").read_text(encoding="utf-8"))
+        return {
+            "ok": True,
+            "document_id": document_id,
+            "index_type": "text_only",
+            "meta": meta,
+            "chunks": chunks,
+            "paths": {
+                "vectors": str((index_dir / "text_vectors.npy").resolve()),
+                "chunks": str((index_dir / "text_chunks.json").resolve()),
+                "meta": str((index_dir / "text_meta.json").resolve()),
+            },
+        }
+    except OllamaError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/search")
 def search_document(
     document_id: str,

@@ -104,3 +104,25 @@ def build_chunks(
             buffer.append(block)
     flush()
     return chunks
+
+
+def build_text_chunks(
+    blocks: list[dict],
+    document_id: str,
+    doc_title: str,
+    max_chars: int = 1200,
+    overlap_chars: int = 120,
+) -> list[dict]:
+    """Build text-only chunks while excluding figures and tables."""
+    text_blocks = [
+        block
+        for block in blocks
+        if block.get("type") not in {"figure", "table"}
+    ]
+    return build_chunks(
+        text_blocks,
+        document_id,
+        doc_title,
+        max_chars,
+        overlap_chars,
+    )
